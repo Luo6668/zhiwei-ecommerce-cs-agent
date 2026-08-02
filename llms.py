@@ -5,7 +5,6 @@ from typing import Dict, Optional
 from langchain_openai import ChatOpenAI
 from langchain_core.messages import HumanMessage
 from config import settings
-import torch
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +101,7 @@ def get_embedder():
 class BGEReranker:
     def __init__(self, model_path):
         # 弃用有Bug的CrossEncoder，使用原生transformers精准加载
+        import torch
         from transformers import AutoModelForSequenceClassification, AutoTokenizer, AutoConfig
         from safetensors.torch import load_file as sf_load
         import os
@@ -114,6 +114,7 @@ class BGEReranker:
         self.model = self.model.half().cuda(0)
         self.model.eval()
     def rerank(self, query, docs, top_k=3):
+        import torch
         if not docs:
             return []
         pairs = [[query, doc.page_content] for doc in docs]

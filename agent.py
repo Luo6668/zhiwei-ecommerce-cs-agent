@@ -5,11 +5,9 @@ from typing import Optional, List
 from langchain_openai import ChatOpenAI
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage, AIMessage
 from langchain_core.tools import StructuredTool
-from mcp import StdioServerParameters
-from mcp.client.stdio import stdio_client
-from mcp.client.session import ClientSession
-from langchain_mcp_adapters.tools import load_mcp_tools
 from memory import get_memory
+from config import settings
+from fallback import normalize_tool_result
 
 logger = logging.getLogger(__name__)
 
@@ -24,12 +22,18 @@ SYSTEM_PROMPT = """你是专业的电商智能客服助手。
 class AgentResult:
     answer: str
     intent: str = "agent"
+    tool_calls: List[dict] = None
 
 def _load_tool_schemas() -> list:
     """启动时通过 MCP 协议加载工具的 JSON schema 描述"""
     import concurrent.futures
 
     async def _async_load():
+        from mcp import StdioServerParameters
+        from mcp.client.stdio import stdio_client
+        from mcp.client.session import ClientSession
+        from langchain_mcp_adapters.tools import load_mcp_tools
+
         server_params = StdioServerParameters(command="python", args=["mcp_server.py"])
         async with stdio_client(server_params) as (read, write):
             async with ClientSession(read, write) as session:
@@ -50,6 +54,18 @@ def _load_tool_schemas() -> list:
     with concurrent.futures.ThreadPoolExecutor() as pool:
         future = pool.submit(_run)
         return future.result(timeout=30)
+
+
+def _fallback_tool_schemas() -> list:
+    """MCP 不可用时，用静态描述注册本地工具。"""
+    return [
+        {"name": "query_order", "description": "查询订单状态、金额和商品详情。必须提供 order_id 参数，如 1001 或 OD20240115001。"},
+        {"name": "cancel_order", "description": "取消订单。必须提供 order_id 参数，如 1001 或 OD20240115001。"},
+        {"name": "query_logistics", "description": "查询物流轨迹。必须提供 order_id 参数，如 1001 或 OD20240115001。"},
+        {"name": "check_stock", "description": "查询商品库存价格。必须提供 product_id 参数。"},
+        {"name": "compare_products", "description": "对比多个商品的参数、价格和库存。输入多个商品编号，用逗号分隔，如 P001,P003。"},
+        {"name": "search_knowledge", "description": "检索知识库，回答运费、售后、退换货政策、商品参数、产品说明等知识类问题。必须提供 query 参数。"},
+    ]
 
 def _build_tools(schemas: list) -> list:
     """用 MCP 获取的 schema + 本地函数构建 LangChain 工具"""
@@ -83,14 +99,18 @@ def _build_tools(schemas: list) -> list:
 class CustomerServiceAgent:
     def __init__(self):
         self._llm = ChatOpenAI(
-            model="qwen2.5-72b-awq",
-            api_key="EMPTY",
-            base_url="http://localhost:8900/v1",
+            model=settings.LLM_MODEL,
+            api_key=settings.LLM_API_KEY,
+            base_url=settings.LLM_BASE_URL,
             temperature=0.0
         )
         # 启动时通过 MCP 加载工具 schema，然后绑定本地函数
         logger.info("通过 MCP 协议加载工具描述...")
-        schemas = _load_tool_schemas()
+        try:
+            schemas = _load_tool_schemas()
+        except Exception as e:
+            logger.warning("MCP 加载失败，使用本地静态工具描述: %s", str(e))
+            schemas = _fallback_tool_schemas()
         logger.info("MCP 返回 %d 个工具描述", len(schemas))
         self._tools = _build_tools(schemas)
         self._tool_map = {t.name: t for t in self._tools}
@@ -111,6 +131,7 @@ class CustomerServiceAgent:
             messages.append(HumanMessage(content=input_content))
 
             final_answer = ""
+            executed_tool_calls = []
             for _ in range(5):
                 resp = self._llm_with_tools.invoke(messages)
                 messages.append(resp)
@@ -122,6 +143,7 @@ class CustomerServiceAgent:
                 for tc in resp.tool_calls:
                     tool_name = tc["name"]
                     tool_args = tc["args"]
+                    executed_tool_calls.append({"name": tool_name, "args": tool_args})
                     logger.info("Agent执行工具调用: %s(%s)", tool_name, tool_args)
 
                     tool_instance = self._tool_map.get(tool_name)
@@ -133,13 +155,17 @@ class CustomerServiceAgent:
                     else:
                         result = f"未找到工具: {tool_name}"
 
+                    result = normalize_tool_result(str(result))
                     messages.append(ToolMessage(content=str(result), tool_call_id=tc["id"]))
 
             clean_answer = final_answer.replace("```json", "").replace("```", "").replace("**", "").strip()
-            return AgentResult(answer=clean_answer if clean_answer else "抱歉，暂时无法回答您的请求。")
+            return AgentResult(
+                answer=clean_answer if clean_answer else "抱歉，暂时无法回答您的请求。",
+                tool_calls=executed_tool_calls,
+            )
         except Exception as e:
             logger.error("Agent执行异常: %s", str(e))
-            return AgentResult(answer="系统繁忙，请稍后重试。")
+            return AgentResult(answer="系统繁忙，请稍后重试。", tool_calls=[])
 
 _agent: Optional[CustomerServiceAgent] = None
 

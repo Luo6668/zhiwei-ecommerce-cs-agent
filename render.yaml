@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: zhiwei-ecommerce-cs-agent
+    env: docker
+    dockerfilePath: ./Dockerfile.lite
+    plan: free
+    autoDeploy: false
+    envVars:
+      - key: LLM_BASE_URL
+        value: https://api.deepseek.com/v1
+      - key: LLM_MODEL
+        value: deepseek-chat
+      - key: ENABLE_VECTOR_SEARCH
+        value: "false"
+      - key: ENABLE_ES_SEARCH
+        value: "false"
+      - key: LLM_API_KEY
+        sync: false

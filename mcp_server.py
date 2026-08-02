@@ -1,13 +1,39 @@
 import logging
 import pymysql
-from mcp.server.fastmcp import FastMCP
 from config import settings
 
 logger = logging.getLogger(__name__)
 
+try:
+    from mcp.server.fastmcp import FastMCP
+except Exception:
+    class FastMCP:
+        """MCP 未安装时的本地降级版本。
+
+        作用：保留工具函数可直接被 Agent 调用，避免本地轻量运行时因为缺少 MCP 包直接启动失败。
+        """
+        def __init__(self, name: str):
+            self.name = name
+
+        def tool(self):
+            def decorator(func):
+                return func
+            return decorator
+
+        def run(self):
+            raise RuntimeError("MCP is not installed. Local tool functions are still available.")
+
 mcp = FastMCP("Zhiwei-Ecommerce-Skills")
 
-STATUS_MAP = {"shipped": "已发货", "pending": "待发货", "delivered": "已签收", "in_transit": "运输中"}
+STATUS_MAP = {
+    "shipped": "已发货",
+    "pending": "待发货",
+    "delivered": "已签收",
+    "in_transit": "运输中",
+    "cancelled": "已取消",
+    "refunded": "已退款",
+    "after_sales": "售后处理中",
+}
 
 def get_db():
     return pymysql.connect(
@@ -22,7 +48,7 @@ def get_db():
 
 @mcp.tool()
 def query_order(order_id: str) -> str:
-    """查询订单状态、金额和商品详情。必须提供 order_id 参数。"""
+    """查询订单状态、金额和商品详情。必须提供 order_id 参数，如 1001 或 OD20240115001。"""
     try:
         conn = get_db()
         cur = conn.cursor()
@@ -52,26 +78,43 @@ def query_order(order_id: str) -> str:
 
 @mcp.tool()
 def cancel_order(order_id: str) -> str:
-    """取消订单。必须提供 order_id 参数。"""
+    """取消订单。必须提供 order_id 参数，如 1001 或 OD20240115001。"""
     try:
         conn = get_db()
         cur = conn.cursor()
         cur.execute("SELECT status FROM orders WHERE order_id = %s", (order_id.upper(),))
         row = cur.fetchone()
-        conn.close()
         if not row:
+            conn.close()
             return f"订单 {order_id} 不存在"
         if row["status"] == "shipped":
+            conn.close()
             return f"订单 {order_id} 已发货，无法直接取消，请拒收或申请售后"
         if row["status"] == "delivered":
+            conn.close()
             return f"订单 {order_id} 已签收，无法取消，请申请退货退款"
+        if row["status"] == "cancelled":
+            conn.close()
+            return f"订单 {order_id} 已经取消，无需重复操作"
+        if row["status"] == "refunded":
+            conn.close()
+            return f"订单 {order_id} 已退款完成，无需取消"
+        if row["status"] == "after_sales":
+            conn.close()
+            return f"订单 {order_id} 正在售后处理中，暂不支持直接取消"
+        cur.execute(
+            "UPDATE orders SET status = 'cancelled', updated_at = NOW() WHERE order_id = %s",
+            (order_id.upper(),)
+        )
+        conn.commit()
+        conn.close()
         return f"订单 {order_id} 取消成功，退款将于1-3个工作日原路退回"
     except Exception as e:
         return f"取消订单 {order_id} 失败"
 
 @mcp.tool()
 def query_logistics(order_id: str) -> str:
-    """查询物流轨迹。必须提供 order_id 参数。"""
+    """查询物流轨迹。必须提供 order_id 参数，如 1001 或 OD20240115001。"""
     try:
         conn = get_db()
         cur = conn.cursor()

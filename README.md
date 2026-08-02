@@ -1,261 +1,261 @@
-# 知微 Agent 电商智能客服中台
+# 知微 ZHIWEI：跨境电商智能客服 Agent 系统
 
-聚焦电商场景咨询意图杂、PDF 商品和规则手册信息提取难以及核心业务办理依赖人工等痛点，搭建全栈电商智能客服中台。系统采用"意图拦截分流 + Agent 工具调度"架构，构建起多模态文档解析与结构化入库、意图驱动的 Agent 自主调度业务工具与 RAG 知识检索并经混合召回与交叉编码器重排生成回答、四维自动化量化评测的完整闭环链路，显著提升复杂咨询环境下的响应速度与回复精度。
+这是一个面向跨境电商售前导购与售后客服场景的 AI Agent 项目。它不是单纯的聊天机器人，而是把用户问题路由到不同能力：
+
+- 查订单、查物流、查库存：调用后端业务工具，查询 MySQL 业务数据。
+- 问退换货、运费、优惠券、清关规则：进入 RAG 知识库检索后再生成回答。
+- 连续追问：通过 Redis 和结构化上下文记住上一轮订单号、商品编号、预算、用途等信息。
+- 异常问题：缺少参数、查不到数据、检索为空时主动追问或兜底，不让模型硬编。
+
+项目当前重点是“可运行、可解释、可追踪、可评测”，用于验证 Agent 路由、Tool Calling、RAG、上下文管理和自动化评测在电商客服场景中的落地效果。
 
 ---
 
 ## 技术栈
 
-| 层级 | 技术选型 |
-|------|---------|
-| **大模型推理** | Qwen2.5-72B-AWQ（vLLM 部署，4 卡张量并行） |
-| **意图识别** | Qwen2.5-1.5B-Instruct（本地 FP16 GPU 推理，三分类） |
-| **Embedding** | BAAI/bge-large-zh-v1.5（本地部署，1024 维） |
-| **Reranker** | BAAI/bge-reranker-base（本地 CrossEncoder，safetensors 加载） |
-| **文档解析** | MinerU 3.0（pipeline 后端 + GPU 加速） |
-| **OCR** | RapidOCR（ONNX Runtime 推理） |
-| **向量库** | ChromaDB 0.4.24（HNSW + cosine 距离） |
-| **全文检索** | Elasticsearch 8.11（BM25 + jieba 分词扩展） |
-| **关系数据库** | MySQL 8.0（订单、商品、物流、用户数据） |
-| **缓存 & 会话** | Redis 7（对话历史窗口 + RAG 结果缓存） |
-| **后端框架** | FastAPI + Uvicorn |
-| **前端** | Vue 3 + Tailwind CSS 单页应用（聊天界面 + 评测看板） |
-| **Agent 框架** | LangChain + MCP 协议（ReAct 循环，最多 5 轮工具调用） |
-| **容器化** | Podman Compose 编排（MySQL / ChromaDB / ES / Redis） |
+| 模块 | 技术 |
+| --- | --- |
+| 后端服务 | Python / FastAPI / Uvicorn |
+| 大模型调用 | DeepSeek API（OpenAI-compatible 接口） |
+| Agent 编排 | 规则路由 + LLM 判断 + 工具调用 |
+| 业务数据 | MySQL |
+| 会话上下文 | Redis |
+| 知识库问答 | RAG、本地知识库、可选 Chroma / Elasticsearch |
+| 前端页面 | Vue 单页应用 / Tailwind CSS |
+| 可观测性 | Agent Trace / 响应耗时 / 工具调用记录 |
+| 自动评测 | eval_runner.py / JSON 测试集 / 评测看板 |
 
 ---
 
-## 系统架构
+## 核心业务能力
 
-```
-用户输入（文本 / 图片 / 语音）
-   │
-   ▼
-┌────────────────────────┐
-│  意图识别引擎（双层策略）  │
-│  规则引擎 → Qwen2.5-1.5B │
-└──────────┬─────────────┘
-           │
-     ┌─────┼──────────────┐
-     │     │              │
-  chitchat  tool_call/rag  未命中
-     │     │              │
-     ▼     ▼              ▼
-  命中FAQ  标签注入Agent ◄──┘
-  直接返回     │
-     │        ▼
-     │   Agent（Qwen2.5-72B-AWQ）
-     │   ReAct 循环，最多 5 轮
-     │        │
-     │   ┌────┴─────┐
-     │   │          │
-     │  业务工具   知识检索工具
-     │  直连MySQL  search_knowledge
-     │   │          │
-     │   │     ┌────┴────────────────┐
-     │   │     │ 查询扩展 → 双路召回   │
-     │   │     │ RRF 融合 → Reranker  │
-     │   │     │ Top3 生成回答        │
-     │   │     └─────────────────────┘
-     │   │          │
-     ▼   ▼          ▼
-┌─────────────────────────┐
-│       返回结果            │
-└─────────────────────────┘
+### 1. 售前导购
 
-  ┌─────────────────────────────────┐
-  │  Redis 对话历史 & RAG 缓存       │
-  │  · 滑动窗口 15 轮（30 条消息）     │
-  │  · 会话 TTL 2 小时                │
-  │  · RAG 缓存 TTL 10 分钟           │
-  └─────────────────────────────────┘
-```
+用户可以输入类似：
+
+- 学生买电脑预算5000左右推荐什么？
+- 游戏
+- 帮我对比一下 P001 和 P006
+- P006 还有库存吗？
+
+系统会结合商品资料、预算、用途和库存信息生成导购回复。
+
+### 2. 售后客服
+
+用户可以输入类似：
+
+- 电脑激活后还能退吗？
+- 退款多久到账？
+- 优惠券为什么用不了？
+- 跨境商品清关需要提供什么？
+
+系统会优先基于知识库资料回答，避免模型凭空编造规则。
+
+### 3. 订单与物流查询
+
+用户可以输入类似：
+
+- 查一下订单1001的状态
+- 物流呢？
+- 查订单1002
+- 查物流1003
+
+系统会从上下文中复用订单号，并调用订单或物流工具查询业务数据。
+
+### 4. 容错与兜底
+
+系统对常见异常做了处理：
+
+- 用户只说“查订单”但没给订单号：主动追问订单号。
+- 用户输入不存在的订单号：提示没有查到，建议检查。
+- 用户问知识库没有的内容：说明暂未查到明确资料，建议补充信息或转人工。
+- 工具调用失败：返回统一兜底回复，不让页面崩溃。
 
 ---
 
-## 一、知识入库
+## 系统工作流
 
-### 1.1 数据来源
-
-大疆 DJI Mini 4 Pro 无人机 PDF 说明书（约 100 页）和 4 份电商规则 PDF 说明书（每份 1 页以内）。
-
-### 1.2 提取方式
-
-使用 MinerU 将 PDF 转换为结构化 Markdown 文件。对于 Markdown 中的嵌入图片，调用 RapidOCR 提取图片内容。提取后的 Markdown 还经过清洗处理，HTML 表格通过 LLM 转换为自然语言描述，去除水印、残留标签和无效内容。
-
-### 1.3 切分入库
-
-采用父子块两级切分策略：
-
-- **父块：** 优先按 Markdown 标题层级（H1 → H4）进行语义切分，每个父块对应一个完整的章节段落，并在内容前拼接标题路径以保留上下文。若文档无明显标题结构，则退化为按 1500 字符滑动窗口切分（重叠 200 字符）。父块写入 Elasticsearch，用于关键词全文检索和父块回溯。
-
-- **子块：** 将每个父块进一步按 500 字符（重叠 80 字符）切成更细粒度的子块，每个子块携带其所属父块的 parent_id。子块经 BAAI/bge-large-zh-v1.5 向量模型编码后写入 ChromaDB 用于语义向量检索，同时原文写入 Elasticsearch 用于关键词精确匹配，实现双路召回。
-
----
-
-## 二、数据检索
-
-用户提问后，系统采用意图识别分流 → Agent 统一推理的两阶段架构。
-
-### 2.1 意图识别与分流
-
-意图识别采用规则优先 + 小模型兜底的双层策略。
-
-**第一层规则引擎对输入做快速判断：**
-
-- 通过字典精确匹配 FAQ 预设问答对返回；
-- 包含订单号（OD 开头）或商品编号（P001 等）的问题直接标记为 tool_call；
-- 通过关键词匹配检测输入中是否包含政策规则类词汇或产品参数类词汇，命中且不包含具体订单号或商品编号时，直接标记为 rag；
-
-**第二层对规则未能覆盖的问题：**
-
-调用本地部署的 Qwen2.5-1.5B 进行三分类（chitchat / tool_call / rag），当模型输出不在合法标签范围内时，让 Agent 自己判断。
-
-**辅助功能：**
-
-- 上传图片的请求标记为 image_query 并通过 RapidOCR 提取图片文字拼入提问。
-- 前端集成了 Web Speech API 语音识别功能，支持中文语音实时转文字。用户点击麦克风按钮后，浏览器端完成语音识别并自动填入输入框，不额外消耗服务端资源。
-
-### 2.2 Agent 统一推理
-
-闲聊命中 FAQ 直接返回预设回答。其余问题将意图标签作为路由提示注入 Qwen2.5-72B-AWQ（vLLM 部署，4 卡张量并行）驱动的 Agent，Agent 采用 ReAct 循环模式，最多迭代 5 轮，根据标签自主选择调用对应工具。工具启动时通过 MCP 协议加载描述注册，共 5 个工具：query_order（订单查询）、cancel_order（取消订单）、query_logistics（物流追踪）、check_stock（库存查询）直连 MySQL 获取实时数据，search_knowledge（知识检索）触发 RAG 检索管线。若用户缺少订单号等必要参数，Agent 会主动追问。
-
-### 2.3 工具执行与 RAG 检索管线
-
-Agent 根据标签自主调用对应工具：业务工具（query_order、cancel_order、query_logistics、check_stock、compare_products）直连 MySQL 查询实时订单、物流与库存数据，即时返回结果。知识检索工具（search_knowledge）触发 RAG 检索管线：首先对用户原始提问通过 LLM 生成 2 条语义改写（查询扩展），连同原始查询共 3 条 query 并行启动 Chroma 向量检索和 ES 关键词检索各返回 15 条候选。ES 检索采用短语匹配（boost 5.0）、全词匹配（boost 3.0）和分词匹配（boost 1.5）三路 should 组合，并通过 jieba 分词优化中文召回。召回的子块通过其携带的 parent_id 回溯到 Elasticsearch 中对应的完整父块内容，恢复上下文完整性。随后对所有候选文档进行 RRF 融合排序，取 Top 15 送入 BAAI/bge-reranker-base 交叉编码器精排，最终取 Top 3 作为参考资料生成回答。
-
-### 2.4 对话记忆与缓存
-
-通过 Redis 维护会话上下文，滑动窗口保留最近 15 轮对话（30 条消息），会话有效期 2 小时，过期自动清除。Agent 推理时将历史对话注入 messages 列表，确保多轮对话中能理解代词指代和上下文承接。同时 RAG 查询结果缓存至 Redis（TTL 10 分钟，key 基于 query 的 MD5），相同问题短时间内重复提问直接返回缓存，避免重复检索和推理。
-
----
-
-## 三、效果评测
-
-系统内置自动化评测框架，基于 33 条覆盖闲聊、工具调用和知识问答三类场景的评测用例，从四个维度量化系统表现：
-
-- **意图识别准确率：** 采用三分类评估（chitchat / tool_call / rag），计算预测标签与期望标签的匹配率。
-- **检索召回率：** 每条评测用例预设 2-3 个核心关键词，计算公式为：命中关键词数 / 预设关键词总数。
-- **生成质量：** 采用大模型自评方式，将用户问题和系统回答送入 Qwen2.5-72B，按 0-100 分评判回答的相关性和准确性。评分标准为：0 分完全不相关或错误，50 分部分回答但不完整，80 分准确但略显冗余，100 分准确且简洁。对于包含"无法"、"抱歉"等拒答词或长度不足 5 字的回答，直接赋 10 分。
-- **平均延迟：** 记录每条评测从发起提问到返回完整回答的端到端耗时，涵盖意图识别、检索召回、重排序、Agent 推理及工具调用的全链路时间。
-
----
-
-## 四、评测结果
-
-| 指标 | 数值 | 说明 |
-|------|------|------|
-| **意图准确率** | **97%** | 33 条样本意图识别正确率 |
-| **检索召回率** | **85.9%** | 基于关键词命中率衡量文档召回质量 |
-| **生成质量** | **90.3 / 100** | LLM-as-a-Judge 对回答相关性和准确性打分 |
-| **平均延迟** | **2.8s** | 含意图识别 + 工具调用 + 检索 + 生成全链路耗时 |
-
----
-
-## 五、效果展示
-
-### 聊天界面
-<img width="1916" height="909" alt="023c336ed7a958d5e22caae4e53b488e" src="https://github.com/user-attachments/assets/71c6c6f0-d414-4ac4-9794-5a62fb9a3d83" />
-
-<!-- 在此粘贴聊天界面截图 -->
-<img width="1916" height="909" alt="bc2a8d658d2a521d2ee727942e175a34" src="https://github.com/user-attachments/assets/ba84a4ad-cf1b-4d00-91c6-fad5ab735cfd" />
-<img width="1919" height="907" alt="ae22f094f454510d0f2b9bb760b0d257" src="https://github.com/user-attachments/assets/0bd50709-8528-4922-b562-16eb1cc67e38" />
-<img width="1919" height="908" alt="3a1ae7672ba08266ab1e1ad1d85cc500" src="https://github.com/user-attachments/assets/e79ec9c2-3ba9-4fa4-8904-65e054020a90" />
-
-### 评测看板
-
-<!-- 在此粘贴评测看板截图 -->
-<img width="1914" height="893" alt="c068ea7f6daa48fe0722c29e5e00e3e7" src="https://github.com/user-attachments/assets/13fc9be4-0ed6-4165-b2b2-1b25734ac231" />
-
----
-
-## 项目结构
-
-```
-zhiwei-agent/
-├── main.py              # FastAPI 入口，/chat/sync、/eval/run 接口，启动时预加载 Reranker
-├── config.py            # Pydantic Settings 统一配置，读取 .env 环境变量
-├── dialog.py            # 对话管理器，协调意图识别、图片处理、标签注入、Agent 调用
-├── agent.py             # ReAct Agent，启动时 MCP 加载工具 schema，运行时本地调用工具函数
-├── intent.py            # 双层意图识别：规则引擎（FAQ/正则/关键词）+ Qwen2.5-1.5B 分类
-├── mcp_server.py        # MCP 工具服务，5 个工具（4 业务 + 1 知识检索）直连 MySQL 和 RAG
-├── rag.py               # RAG 管线：查询扩展 → 双路并行召回 → RRF 融合 → Reranker 精排 → LLM 生成
-├── llms.py              # LLM / Embedder / Reranker 封装，含响应缓存
-├── vectorstore.py       # ChromaDB 向量库：去重写入、cosine 检索、集合管理
-├── es_client.py         # Elasticsearch：索引管理、jieba 分词、三路混合查询、父块回溯
-├── memory.py            # Redis 对话历史，滑动窗口 15 轮 + 自动过期
-├── multimodal.py        # RapidOCR 图片文字提取
-├── evaluation.py        # 评测引擎：意图匹配 + 关键词召回 + LLM-as-a-Judge 打分
-├── run_eval.py          # 命令行评测脚本
-├── reimport_clean.py    # 知识库清洗重导：HTML 表格 LLM 转换 + 水印去除 + 父子块切分入库
-├── import_kb.py         # JSON 知识库导入，双写 ChromaDB + ES
-├── clean_kb.py          # 数据清理，重置 ChromaDB / ES / Redis
-├── docker-compose.yml   # 容器编排：MySQL / ChromaDB / ES / Redis
-├── init.sql             # MySQL 建表 DDL
-├── init_data.sql        # MySQL 初始数据：5 款商品、3 笔订单、物流轨迹
-├── frontend/
-│   └── index.html       # Vue 3 + Tailwind CSS 聊天界面 + 评测看板 + 语音输入 + 图片上传
-├── qwen/
-│   └── Qwen2.5-1.5B-Instruct/  # 本地意图识别小模型
-└── test_data/
-    ├── eval_cases.json          # 33 条评测用例
-    ├── knowledge_base.json      # 结构化知识条目（运费/售后/DJI 参数等）
-    └── *.pdf                    # DJI 用户手册 + 4 份电商规则文档
+```text
+用户输入
+  ↓
+DialogManager 接收请求
+  ↓
+提取结构化上下文：订单号 / 商品编号 / 预算 / 用途 / 商品类别
+  ↓
+缺参数兜底判断
+  ↓
+意图识别与路由
+  ├─ 订单/物流/库存/商品对比 → Tool Calling → MySQL
+  ├─ 售后政策/运费/优惠券/清关 → RAG 检索 → 知识库
+  └─ 普通补充信息 → 结合上下文继续回答
+  ↓
+LLM 生成客服式回复
+  ↓
+写入 Redis 会话历史和结构化上下文
+  ↓
+返回 answer + trace
 ```
 
+更多架构说明见 [ARCHITECTURE.md](./ARCHITECTURE.md)。
+
 ---
 
-## 快速开始
+## Agent Trace
 
-### 1. 环境准备
+每次回答都会记录一份 Trace，用来解释系统为什么这么答：
+
+- 识别到的意图
+- 触发的能力类型：tool / rag / fallback / direct
+- 调用的工具名称
+- 数据来源
+- 是否使用历史上下文
+- 使用了哪些上下文字段
+- 响应耗时
+
+Trace 用于定位每次回答的执行链路，方便排查错误路由、工具异常、上下文丢失和知识库命中不足等问题。
+
+---
+
+## 自动评测结果
+
+项目内置 `test_data/eval_cases_v2.json` 测试集，覆盖售前、售中、售后、复购、多轮上下文和异常兜底。
+
+最近一次真实运行结果：
+
+| 指标 | 结果 |
+| --- | --- |
+| 测试用例数 | 12 |
+| 通过率 | 100% |
+| 路由准确率 | 100% |
+| 工具调用准确率 | 100% |
+| 关键词命中率 | 100% |
+| 上下文承接成功率 | 100% |
+| 缺参数兜底成功率 | 100% |
+| 平均响应时间 | 5.099s |
+| P95 响应时间 | 23.117s |
+
+说明：当前测试集规模较小，主要用于 MVP 回归验证。后续可以继续扩充更多真实客服问题、bad case 和压力测试样本。
+
+---
+
+## 快速启动
+
+### 1. 进入项目目录
 
 ```bash
-cd zhiwei-agent
-cp .env.example .env   # 按需修改 API Key 和数据库连接
+cd "/Users/lawerance/Documents/agent 开发/zhiwei-ecommerce-cs-agent"
 ```
 
-### 2. 启动基础服务
+### 2. 配置环境变量
+
+复制示例文件：
 
 ```bash
-podman-compose up -d   # 启动 MySQL / ChromaDB / ES / Redis
+cp .env.example .env
 ```
 
-### 3. 启动 vLLM 推理服务
+在 `.env` 中配置模型和数据库信息。API Key 只放在 `.env`，不要写进代码或提交记录。
+
+### 3. 启动依赖服务
+
+如果使用 Docker：
 
 ```bash
-CUDA_VISIBLE_DEVICES=4,5,6,7 nohup vllm serve ~/qwen2.5-72b-awq \
-  --served-model-name qwen2.5-72b-awq \
-  --host 0.0.0.0 --port 8900 \
-  --tensor-parallel-size 4 \
-  --max-model-len 8192 \
-  --gpu-memory-utilization 0.90 \
-  --enable-auto-tool-choice --tool-call-parser hermes \
-  > /tmp/vllm_72b.log 2>&1 &
+docker compose up -d
 ```
 
-### 4. 导入知识库
+项目主要依赖 MySQL 和 Redis。Chroma / Elasticsearch 属于可选增强能力。
+
+### 4. 启动后端
 
 ```bash
-# 导入 JSON 结构化知识
-python import_kb.py
-
-# 导入 PDF 文档（需先通过 MinerU 解析产出 Markdown）
-python reimport_clean.py
+.venv/bin/python -m uvicorn main:app --host 127.0.0.1 --port 5050
 ```
 
-### 5. 启动应用
+浏览器访问：
+
+```text
+http://127.0.0.1:5050/
+```
+
+---
+
+## 常用接口
+
+### 健康检查
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 uvicorn main:app --host 0.0.0.0 --port 5050
+curl http://127.0.0.1:5050/health
 ```
 
-### 6. 访问服务
-
-- 聊天界面：http://localhost:5050
-- API 文档：http://localhost:5050/docs
-
-### 7. 运行评测
+### 同步聊天
 
 ```bash
-python run_eval.py
+curl -X POST http://127.0.0.1:5050/chat/sync \
+  -H "Content-Type: application/json" \
+  --data '{"session_id":"demo","question":"查一下订单1001的状态"}'
 ```
+
+### 查看评测报告
+
+```bash
+curl http://127.0.0.1:5050/eval/report
+```
+
+### 运行评测
+
+```bash
+.venv/bin/python eval_runner.py
+```
+
+---
+
+## 推荐体验问题
+
+见 [DEMO_SCRIPT.md](./DEMO_SCRIPT.md)。
+
+最推荐现场演示这 5 个：
+
+1. `查一下订单1001的状态`
+2. `物流呢？`
+3. `查订单`
+4. `P006还有库存吗？`
+5. `学生买电脑预算5000左右推荐什么？` 然后追问 `游戏`
+
+---
+
+## 项目文件说明
+
+| 文件 | 作用 |
+| --- | --- |
+| `main.py` | FastAPI 入口，提供聊天、评测、页面访问接口 |
+| `dialog.py` | 对话总控，串联上下文、兜底、Agent 和 Trace |
+| `agent.py` | Agent 执行逻辑，负责工具选择和回答生成 |
+| `mcp_server.py` | 本地业务工具实现，例如订单、物流、库存、商品对比 |
+| `rag.py` | 知识库检索与回答生成 |
+| `memory.py` | Redis 会话历史和结构化上下文管理 |
+| `context_state.py` | 从用户输入中抽取订单号、商品编号、预算、用途等字段 |
+| `fallback.py` | 缺参数、查不到数据、工具异常等兜底处理 |
+| `trace.py` | Agent Trace 标准化结构 |
+| `eval_runner.py` | 自动化评测脚本 |
+| `frontend/index.html` | 聊天页面和自动评测看板 |
+| `test_data/eval_cases_v2.json` | 自动化评测用例 |
+| `test_data/eval_results_v2.json` | 最近一次评测结果 |
+
+---
+
+## 项目总结
+
+一句话概括：
+
+> 这个项目是一个跨境电商智能客服 Agent，核心不是单纯聊天，而是让模型根据用户意图选择查数据库、查知识库或继续追问，并通过 Redis 记住上下文，通过 Trace 和评测看板验证链路是否稳定。
+
+当前已完成能力：
+
+- 电商客服业务场景拆分；
+- 订单、物流、库存等业务工具调用；
+- 售后规则类 RAG 问答；
+- Redis 多轮上下文管理；
+- 缺参数、查不到、检索为空等兜底策略；
+- Agent Trace 执行链路记录；
+- 自动化评测脚本与评测看板。

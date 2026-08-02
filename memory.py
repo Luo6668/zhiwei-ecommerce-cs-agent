@@ -29,6 +29,9 @@ class ChatMemory:
     def _get_key(self, session_id: str) -> str:
         return f"chat_history:{session_id}"
 
+    def _get_context_key(self, session_id: str) -> str:
+        return f"chat_context:{session_id}"
+
     def add_message(self, session_id: str, role: str, content: str):
         if not self.redis_client:
             return
@@ -55,11 +58,31 @@ class ChatMemory:
             logger.warning("获取历史失败: %s", str(e))
             return []
 
+    def get_context(self, session_id: str) -> Dict:
+        if not self.redis_client:
+            return {}
+        try:
+            data = self.redis_client.get(self._get_context_key(session_id))
+            return json.loads(data) if data else {}
+        except Exception as e:
+            logger.warning("获取结构化上下文失败: %s", str(e))
+            return {}
+
+    def set_context(self, session_id: str, context: Dict):
+        if not self.redis_client:
+            return
+        try:
+            key = self._get_context_key(session_id)
+            self.redis_client.setex(key, self.expire_time, json.dumps(context, ensure_ascii=False))
+        except Exception as e:
+            logger.warning("保存结构化上下文失败: %s", str(e))
+
     def clear(self, session_id: str):
         if not self.redis_client:
             return
         try:
             self.redis_client.delete(self._get_key(session_id))
+            self.redis_client.delete(self._get_context_key(session_id))
         except Exception as e:
             logger.warning("清除历史失败: %s", str(e))
 

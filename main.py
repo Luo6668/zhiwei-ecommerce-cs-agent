@@ -1,4 +1,6 @@
 import uvicorn
+import json
+from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -9,6 +11,7 @@ import base64
 import logging
 from dialog import get_manager
 from typing import Optional
+from trace import build_agent_trace
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +44,48 @@ class ChatRequest(BaseModel):
     session_id: str = "default_session"
     image: Optional[str] = None
 
+def build_trace_meta(question: str, intent: str, latency: float) -> dict:
+    """把机器意图翻译成页面可展示的链路信息。"""
+    q = question.lower()
+
+    if intent == "followup":
+        return {
+            "ability": "多轮上下文承接",
+            "tool": "Redis 会话记忆 + Agent 推理",
+            "source": "历史对话 + 业务知识库",
+            "latency": latency,
+        }
+
+    if intent == "chitchat":
+        return {
+            "ability": "闲聊接待",
+            "tool": "FAQ / 直接回复",
+            "source": "内置欢迎话术",
+            "latency": latency,
+        }
+
+    if any(k in question for k in ["订单", "状态"]) and not any(k in question for k in ["物流", "快递", "取消"]):
+        return {"ability": "订单查询", "tool": "query_order", "source": "MySQL 订单表", "latency": latency}
+    if any(k in question for k in ["物流", "快递", "到哪"]):
+        return {"ability": "物流追踪", "tool": "query_logistics", "source": "MySQL 物流表", "latency": latency}
+    if any(k in question for k in ["取消", "不想要"]):
+        return {"ability": "订单取消", "tool": "cancel_order", "source": "MySQL 订单表", "latency": latency}
+    if any(k in question for k in ["库存", "有货", "多少钱", "价格"]):
+        return {"ability": "库存/价格查询", "tool": "check_stock", "source": "MySQL 商品库存表", "latency": latency}
+    if any(k in question for k in ["对比", "区别", "哪个好"]):
+        return {"ability": "商品对比", "tool": "compare_products", "source": "MySQL 商品表", "latency": latency}
+    if any(k in question for k in ["退", "退款", "换货", "售后", "包邮", "运费", "激活"]):
+        return {"ability": "售后规则问答", "tool": "search_knowledge", "source": "RAG 知识库", "latency": latency}
+    if "p00" in q or "p01" in q:
+        return {"ability": "商品信息查询", "tool": "check_stock", "source": "MySQL 商品表", "latency": latency}
+
+    return {
+        "ability": "Agent 综合问答",
+        "tool": "LLM / Tool Calling 自动选择",
+        "source": "大模型 + 业务上下文",
+        "latency": latency,
+    }
+
 @app.post("/chat/sync")
 async def chat_sync(request: ChatRequest):
     start_time = time.time()
@@ -57,10 +102,25 @@ async def chat_sync(request: ChatRequest):
     response = manager.process(request.question, request.session_id, image_data=image_bytes)
 
     latency = round(time.time() - start_time, 2)
+    intent = response.get("intent", "unknown") if isinstance(response.get("intent"), str) else getattr(response.get("intent"), "value", "unknown")
+    trace = build_agent_trace(
+        question=request.question,
+        intent=intent,
+        latency=latency,
+        raw_intent=response.get("raw_intent"),
+        intent_confidence=response.get("intent_confidence"),
+        used_history=response.get("used_history", False),
+        history_count=response.get("history_count", 0),
+        tool_calls=response.get("tool_calls", []),
+        context_slots=response.get("context_slots", {}),
+        updated_slots=response.get("updated_slots", {}),
+        response_type=response.get("type", "agent_reasoning"),
+    )
     return {
         "answer": response.get("answer", "系统异常，请稍后重试。"),
-        "intent": response.get("intent", "unknown") if isinstance(response.get("intent"), str) else getattr(response.get("intent"), "value", "unknown"),
-        "latency": latency
+        "intent": intent,
+        "latency": latency,
+        "trace": trace,
     }
 
 @app.post("/rag/query")
@@ -73,60 +133,37 @@ async def rag_query_api(request: ChatRequest):
 async def serve_frontend():
     return FileResponse("frontend/index.html")
 
+def _load_eval_report() -> dict:
+    report_path = Path("test_data/eval_results_v2.json")
+    if not report_path.exists():
+        return {
+            "summary": {
+                "total": 0,
+                "passed": 0,
+                "pass_rate": 0,
+                "route_accuracy": 0,
+                "tool_call_accuracy": 0,
+                "keyword_hit_rate": 0,
+                "context_carry_rate": 0,
+                "fallback_success_rate": 0,
+                "avg_latency": 0,
+                "p95_latency": 0,
+            },
+            "results": [],
+        }
+    return json.loads(report_path.read_text(encoding="utf-8"))
+
+
+@app.get("/eval/report")
+async def get_eval_report():
+    return _load_eval_report()
+
+
 @app.post("/eval/run")
 async def run_eval():
-    import json, time
-    from evaluation import get_evaluator
+    from eval_runner import run_eval as run_eval_v2
 
-    with open("test_data/eval_cases.json", "r", encoding="utf-8") as f:
-        cases = json.load(f)
-
-    manager = get_manager()
-    ev = get_evaluator()
-    ev.reset()
-
-    for c in cases:
-        q = c["query"]
-        exp_intent = c.get("expected_intent")
-        keywords = c.get("keywords", [])
-        if not exp_intent:
-            continue
-
-        t0 = time.time()
-        r = manager.process(q, f"eval_{c.get('id')}", "default", skip_cache=True, agent=True)
-        lat = time.time() - t0
-
-        act_intent = r.get("intent", "unknown")
-        ans = r.get("answer", "")
-        
-        ctx_list = r.get("context", [])
-        ctx_str = " ".join([c.get("content", "") for c in ctx_list]) if ctx_list else ""
-        if exp_intent in ("order_query", "order_cancel", "refund_request", "logistics_query", "stock_query", "product_compare", "tool_call"):
-            search_target = ans
-        else:
-            search_target = ctx_str + " " + ans
-
-        ev.record_latency(lat)
-
-        def to_triflow(intent):
-            if intent == "chitchat":
-                return "chitchat"
-            elif intent in ("order_query", "order_cancel", "refund_request", "logistics_query", "stock_query", "product_compare", "tool_call"):
-                return "tool_call"
-            else:
-                return "rag"
-                
-        ev.eval_intent(to_triflow(act_intent), to_triflow(exp_intent))
-        ev.eval_retrieval(search_target, keywords)
-        ev.eval_generation_llm(q, ans)
-
-    rpt = ev.get_report()
-    return {
-        "intent_accuracy": round(rpt["intent_accuracy"] * 100, 1),
-        "retrieval_recall": round(rpt["retrieval_recall"] * 100, 1),
-        "generation_quality": rpt["generation_quality"]["avg_relevance"],
-        "avg_latency": rpt["avg_latency"]
-    }
+    return run_eval_v2()
 
 if __name__ == "__main__":
     uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)

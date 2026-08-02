@@ -1,7 +1,5 @@
 import logging
 import re
-import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
 from typing import List, Optional
 from dataclasses import dataclass
 from enum import Enum
@@ -39,7 +37,11 @@ FAQ_ANSWERS = {
     "ok": "好的，还有其他可以帮您的吗？",
 }
 
-ORDER_ID_PATTERN = re.compile(r'OD\d{10,}', re.IGNORECASE)
+# 支持两类订单号：
+# 1. 真实业务风格：OD20240115001
+# 2. 演示友好风格：1001、1002、1003
+# 这样体验时可以直接问“查一下订单1001”，不用输入很长的订单号。
+ORDER_ID_PATTERN = re.compile(r'(?:OD\d{10,}|\b10\d{2}\b)', re.IGNORECASE)
 PRODUCT_ID_PATTERN = re.compile(r'\bP\d{3}\b', re.IGNORECASE)
 
 @dataclass
@@ -54,6 +56,8 @@ class IntentRecognizer:
         self.model_path = "./qwen/Qwen2.5-1.5B-Instruct"
         logger.info("初始化本地意图识别模型")
         try:
+            import torch
+            from transformers import AutoModelForCausalLM, AutoTokenizer
             self.tokenizer = AutoTokenizer.from_pretrained(self.model_path)
             self.model = AutoModelForCausalLM.from_pretrained(
                 self.model_path,
@@ -112,12 +116,14 @@ class IntentRecognizer:
             return rule_result
 
         if not self.model:
-            return None
+            # 国内轻量版：没有本地 Qwen 小模型时，不让系统崩溃。
+            # 默认交给 Agent 处理，或者走 RAG。
+            return IntentResult(intent=IntentType.RAG, confidence=0.5, entities={})
 
         prompt = f"""你是电商客服意图分类器。将用户输入严格分为三类，只输出标签:
 
 chitchat - 闲聊问候，如"你好""谢谢""在吗"
-tool_call - 需要查数据库的具体操作，必须包含明确的订单号(如OD开头)或商品编号(如P001)，例如"查订单OD20240115001""P001库存多少"
+tool_call - 需要查数据库的具体操作，必须包含明确的订单号(如1001或OD开头)或商品编号(如P001)，例如"查订单1001""查订单OD20240115001""P001库存多少"
 rag - 咨询通用政策规则知识，如运费规则、退换货政策、商品参数说明、售后流程、保修期、配送规则等。注意：即使提到"退款""退货""物流""快递"等词，只要没有具体订单号或商品编号，就是rag
 
 用户输入: {query}
@@ -129,6 +135,7 @@ rag - 咨询通用政策规则知识，如运费规则、退换货政策、商�
         ]
 
         try:
+            import torch
             text = self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
             inputs = self.tokenizer([text], return_tensors="pt").to(self.model.device)
 
